@@ -7,3 +7,4 @@
 .live-indicator.live-offline i{background:#ff737b;box-shadow:0 0 9px #ff737b50}.live-indicator.live-degraded i{background:#f3bc62;box-shadow:0 0 9px #f3bc6250}
 
 .live-indicator.live-neutral i{background:#78818f;box-shadow:none}
+.footer .footer-status-neutral i{background:#727b89;box-shadow:none}

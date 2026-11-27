@@ -4,12 +4,21 @@
 
 DevPulse is lightweight, open-source API monitoring with uptime tracking, latency metrics and incident history. It runs locally, stores its data in SQLite and does not depend on paid services or external APIs.
 
+## See DevPulse in action
+
+<p align="center">
+  <img src="artifacts/devpulse-walkthrough.gif" alt="DevPulse walkthrough: dashboard, monitors, adding a monitor, incidents and history" width="960">
+</p>
+
+The walkthrough uses clearly labeled sample data. See [Public demo](#public-demo) for the hosted preview setup, or [run DevPulse locally](#run-locally) to monitor your own endpoints.
+
 ## Features
 
 - Responsive dashboard with current service states, aggregate uptime, latency and recent incidents.
 - Create, edit, pause, check and delete HTTP monitors using GET or POST.
 - Asynchronous checks with configurable interval and timeout.
 - Persistent check history, incident start and recovery timestamps, and filtered CSV export.
+- Configurable monitor cap and automatic check-history retention (100 monitors and 90 days by default).
 - OpenAPI documentation at `/docs` and a health endpoint at `/api/health`.
 - URL and DNS validation with a pinned public IP for each request, redirect following disabled, and response bodies discarded after a bounded read.
 - SQLite persistence and Docker Compose startup.
@@ -71,7 +80,7 @@ Open <http://localhost:3000>. The API is available at <http://localhost:8000/doc
 
 ## Public demo
 
-The GitHub Pages workflow publishes a static preview with clearly labeled sample data. It does not connect to or expose a live monitoring API. Push to `main`, then set the repository's Pages source to **GitHub Actions** if GitHub has not enabled it automatically. The demo build uses the repository name as its Pages path.
+The GitHub Pages workflow publishes a static preview with clearly labeled sample data. It does not connect to or expose a live monitoring API. Before the first deployment, a repository administrator must open **Settings → Pages → Build and deployment** and set **Source** to **GitHub Actions**, then rerun the failed workflow. Until that one-time setting is in place, `actions/configure-pages` returns `Get Pages site failed` because no Pages site exists yet. The demo build uses the repository name as its Pages path.
 
 The API is deliberately not part of the public demo: this MVP has no authentication. Use the demo site to explore the interface; run the full API locally or in a trusted, access-controlled environment.
 
@@ -101,7 +110,7 @@ Date filters accept ISO 8601 timestamps. Check history is newest first; CSV expo
 
 ## Security and deployment limits
 
-The monitor accepts only HTTP and HTTPS URLs, rejects credentials in URLs and blocks loopback, private, link-local, multicast, reserved and other non-global addresses. It resolves DNS for every check and connects to that validated IP directly, preserving the hostname for HTTP Host and TLS SNI. Redirects are not followed, request timeouts are bounded, and response content is not stored. These controls reduce SSRF and DNS-rebinding exposure.
+The monitor accepts only HTTP and HTTPS URLs, rejects credentials in URLs and blocks loopback, private, link-local, multicast, reserved and other non-global addresses. It resolves DNS for every check and connects to that validated IP directly, preserving the hostname for HTTP Host and TLS SNI. Redirects are not followed, request timeouts are bounded, and response content is not stored. These controls reduce SSRF and DNS-rebinding exposure. The API caps monitors at `MAX_MONITORS` (100 by default), and removes check history older than `CHECK_RETENTION_DAYS` (90 days by default) once a day.
 
 This MVP has no user authentication or custom request headers/body. It is intended for local use or a trusted, access-controlled environment. Do not expose the API publicly without adding authentication, authorization, rate limits and an operational security review. A single process owns the in-process scheduler; multiple replicas would need a distributed scheduling/locking design to avoid duplicate checks.
 

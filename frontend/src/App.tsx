@@ -93,6 +93,8 @@ function App() {
   const [data, setData] = useState<Dashboard | null>(null)
   const [incidents, setIncidents] = useState<Incident[]>([])
   const [history, setHistory] = useState<CheckRow[]>([])
+  const [incidentsUnavailable, setIncidentsUnavailable] = useState(false)
+  const [historyUnavailable, setHistoryUnavailable] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [dialog, setDialog] = useState<Monitor | 'new' | null>(null)
@@ -107,25 +109,55 @@ function App() {
   const refresh = useCallback(async (first = false) => {
     if (first) setLoading(true)
     try {
-      const dashboard = await api.dashboard()
-      setData(dashboard); setError('')
-      setIncidents(await api.incidents())
-      if (location.pathname === '/history') setHistory(await api.history(filterId, start, end))
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not reach the API') }
-    finally { if (first) setLoading(false) }
+      const [dashboardResult, incidentsResult, historyResult] = await Promise.allSettled([
+        api.dashboard(),
+        api.incidents(),
+        location.pathname === '/history' ? api.history(filterId, start, end) : Promise.resolve(null),
+      ] as const)
+      const failures: string[] = []
+      if (dashboardResult.status === 'fulfilled') setData(dashboardResult.value)
+      else failures.push(`Dashboard: ${dashboardResult.reason instanceof Error ? dashboardResult.reason.message : 'Could not load dashboard data'}`)
+      if (incidentsResult.status === 'fulfilled') {
+        setIncidents(incidentsResult.value)
+        setIncidentsUnavailable(false)
+      } else {
+        setIncidentsUnavailable(true)
+        failures.push(`Incidents: ${incidentsResult.reason instanceof Error ? incidentsResult.reason.message : 'Could not load incidents'}`)
+      }
+      if (historyResult.status === 'fulfilled' && historyResult.value !== null) {
+        setHistory(historyResult.value)
+        setHistoryUnavailable(false)
+      } else if (historyResult.status === 'rejected') {
+        setHistoryUnavailable(true)
+        failures.push(`History: ${historyResult.reason instanceof Error ? historyResult.reason.message : 'Could not load check history'}`)
+      }
+      setError(failures.join(' · '))
+    } finally { if (first) setLoading(false) }
   }, [location.pathname, filterId, start, end])
   useEffect(() => { void refresh(true) }, [refresh])
   useEffect(() => { const timer = window.setInterval(() => void refresh(), 10000); return () => window.clearInterval(timer) }, [refresh])
   useEffect(() => { if (!toast) return; const t = window.setTimeout(() => setToast(''), 3200); return () => window.clearTimeout(t) }, [toast])
 
   const monitors = data?.monitors ?? []
+  const monitoringPaused = monitors.length > 0 && monitors.every(monitor => !monitor.enabled)
+  const pendingChecks = monitors.filter(monitor => monitor.enabled && monitor.current_status === 'UNKNOWN').length
   const systemStatus = !data || data.total_monitors === 0
     ? 'Waiting for monitors'
-    : data.offline_monitors > 0
+    : monitoringPaused
+      ? 'Monitoring is paused'
+      : data.offline_monitors > 0
       ? `${data.offline_monitors} service${data.offline_monitors === 1 ? '' : 's'} offline`
       : data.degraded_monitors > 0
         ? `${data.degraded_monitors} service${data.degraded_monitors === 1 ? '' : 's'} degraded`
-        : 'All systems operational'
+        : pendingChecks > 0
+          ? `${pendingChecks} service${pendingChecks === 1 ? '' : 's'} awaiting first check`
+          : 'All systems operational'
+  const hasCompletedCheck = data?.monitors.some(monitor => monitor.enabled && monitor.last_checked_at) ?? false
+  const systemStatusTone = !data || data.total_monitors === 0 || monitoringPaused || pendingChecks > 0 && data.offline_monitors === 0 && data.degraded_monitors === 0
+    ? 'live-neutral'
+    : data.offline_monitors > 0
+      ? 'live-offline'
+      : data.degraded_monitors > 0 ? 'live-degraded' : ''
   const chartData = useMemo(() => (data?.latency_history ?? []).filter(p => p.latency_ms !== null).map(p => ({ ...p, time: new Date(p.checked_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), name: monitors.find(m => m.id === p.monitor_id)?.name ?? 'Monitor' })), [data, monitors])
   async function save() { await refresh(); setToast('Monitor saved successfully') }
   async function remove(monitor: Monitor) {
@@ -158,19 +190,19 @@ function App() {
     </aside>
     {mobileOpen && <button className="mobile-scrim" onClick={() => setMobileOpen(false)} aria-label="Close navigation"/>}
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu icon-button" onClick={() => setMobileOpen(true)} aria-label="Open navigation"><Menu size={20}/></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><b>{pageTitle}</b></div><div className="topbar-right">{isDemo && <span className="period-chip">DEMO · SAMPLE DATA</span>}<span className={`live-indicator ${!data || data.total_monitors === 0 ? 'live-neutral' : data.offline_monitors ? 'live-offline' : data.degraded_monitors ? 'live-degraded' : ''}`}><i/>{systemStatus}</span><span className="top-divider"/><button className="icon-button" aria-label="Help"><CircleHelp size={18}/></button><span className="top-avatar">V</span></div></header>
+      <header className="topbar"><button className="mobile-menu icon-button" onClick={() => setMobileOpen(true)} aria-label="Open navigation"><Menu size={20}/></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><b>{pageTitle}</b></div><div className="topbar-right">{isDemo && <span className="period-chip">DEMO · SAMPLE DATA</span>}<span className={`live-indicator ${systemStatusTone}`}><i/>{systemStatus}</span><span className="top-divider"/><button className="icon-button" aria-label="Help"><CircleHelp size={18}/></button><span className="top-avatar">V</span></div></header>
       <div className="content">
         <div className="page-heading"><div><div className="eyebrow">{location.pathname === '/' ? 'MONITORING OVERVIEW' : 'WORKSPACE'}</div><h1>{location.pathname === '/' ? 'Good morning' : pageTitle}<span className="heading-period">.</span></h1><p>{location.pathname === '/' ? 'Here’s the latest pulse across your services.' : pageTitle === 'Monitors' ? 'Manage endpoints and keep an eye on their health.' : pageTitle === 'Incidents' ? 'Track outages and service recoveries.' : 'Explore individual check results across your services.'}</p></div><div className="heading-actions"><span className="updated-label"><span className="live-dot"/>Live · refreshes every 10s</span>{location.pathname !== '/incidents' && location.pathname !== '/history' && <button className="button primary" onClick={() => setDialog('new')}><Plus size={16}/>Add monitor</button>}</div></div>
         {error && <div className="alert-error" role="alert"><AlertTriangle size={17}/><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss"><X size={16}/></button></div>}
-        {loading ? <div className="loading-state"><span className="spinner"/>Connecting to your workspace…</div> : <Routes>
-          <Route path="/" element={<DashboardPage data={data} monitors={monitors} chartData={chartData} onAdd={() => setDialog('new')} onEdit={m => setDialog(m)} onCheck={checkNow} onToggle={toggle} busyId={busyId} incidents={incidents}/>}/>
+        {loading ? <div className="loading-state"><span className="spinner"/>Connecting to your workspace…</div> : !data && error && (location.pathname === '/' || location.pathname === '/monitors') ? <><div className="empty-state" role="alert"><span className="empty-icon"><AlertTriangle size={22}/></span><h3>Dashboard data is unavailable</h3><p>Check the API connection and retry. The dashboard will show monitoring status when its data loads.</p><button className="button secondary" onClick={() => void refresh(true)}><RefreshCw size={16}/>Retry</button></div>{location.pathname === '/' && <IncidentsPage incidents={incidents} monitors={[]} unavailable={incidentsUnavailable}/>}</> : <Routes>
+          <Route path="/" element={<DashboardPage data={data} monitors={monitors} chartData={chartData} onAdd={() => setDialog('new')} onEdit={m => setDialog(m)} onCheck={checkNow} onToggle={toggle} busyId={busyId} incidents={incidents} incidentsUnavailable={incidentsUnavailable}/>}/>
           <Route path="/monitors" element={<MonitorsPage monitors={monitors} onAdd={() => setDialog('new')} onEdit={m => setDialog(m)} onCheck={checkNow} onToggle={toggle} onDelete={remove} busyId={busyId}/>}/>
-          <Route path="/incidents" element={<IncidentsPage incidents={incidents} monitors={monitors} onFilter={async () => setIncidents(await api.incidents())}/>}/>
-          <Route path="/history" element={<HistoryPage checks={history} monitors={monitors} filterId={filterId} setFilterId={setFilterId} start={start} setStart={setStart} end={end} setEnd={setEnd} onApply={() => void refresh()} exportUrl={api.exportUrl(filterId, start, end)}/>}/>
-          <Route path="/settings" element={<SettingsPage/>}/><Route path="*" element={<DashboardPage data={data} monitors={monitors} chartData={chartData} onAdd={() => setDialog('new')} onEdit={m => setDialog(m)} onCheck={checkNow} onToggle={toggle} busyId={busyId} incidents={incidents}/>}/>
+          <Route path="/incidents" element={<IncidentsPage incidents={incidents} monitors={monitors} unavailable={incidentsUnavailable}/>}/>
+          <Route path="/history" element={<HistoryPage checks={history} monitors={monitors} unavailable={historyUnavailable} filterId={filterId} setFilterId={setFilterId} start={start} setStart={setStart} end={end} setEnd={setEnd} onApply={() => void refresh()} exportUrl={api.exportUrl(filterId, start, end)}/>}/>
+          <Route path="/settings" element={<SettingsPage/>}/><Route path="*" element={<DashboardPage data={data} monitors={monitors} chartData={chartData} onAdd={() => setDialog('new')} onEdit={m => setDialog(m)} onCheck={checkNow} onToggle={toggle} busyId={busyId} incidents={incidents} incidentsUnavailable={incidentsUnavailable}/>}/>
         </Routes>}
       </div>
-      <footer className="footer"><span><i/>DevPulse is monitoring your services</span><span>Open source · Local-first</span></footer>
+      <footer className="footer"><span className={hasCompletedCheck ? '' : 'footer-status-neutral'}><i/>{hasCompletedCheck ? 'DevPulse is monitoring your services' : pendingChecks ? 'Waiting for the first monitor check' : data?.total_monitors ? 'Monitoring is paused' : data ? 'Add a monitor to start tracking services' : 'Monitoring status unavailable'}</span><span>Open source · Local-first</span></footer>
     </main>
     {dialog && <MonitorDialog monitor={dialog === 'new' ? undefined : dialog} onClose={() => setDialog(null)} onSave={save}/>}
     {toast && <div className="toast"><Check size={16}/>{toast}</div>}
@@ -181,13 +213,15 @@ function StatCard({label,value,detail,icon:Icon,tone='neutral'}:{label:string;va
   return <div className="stat-card"><div className="stat-top"><span>{label}</span><span className={`stat-icon ${tone}`}><Icon size={17}/></span></div><div className="stat-value">{value}</div><div className="stat-detail">{detail}</div></div>
 }
 
-function DashboardPage({data,monitors,chartData,onAdd,onEdit,onCheck,onToggle,busyId,incidents}:{data:Dashboard|null;monitors:Monitor[];chartData:object[];onAdd:()=>void;onEdit:(m:Monitor)=>void;onCheck:(m:Monitor)=>void;onToggle:(m:Monitor)=>void;busyId:number|null;incidents:Incident[]}) {
-  const health = (data?.offline_monitors ?? 0) > 0 ? 'Attention needed' : (data?.degraded_monitors ?? 0) > 0 ? 'Some services degraded' : monitors.length ? 'All systems operational' : 'Awaiting monitors'
+function DashboardPage({data,monitors,chartData,onAdd,onEdit,onCheck,onToggle,busyId,incidents,incidentsUnavailable}:{data:Dashboard|null;monitors:Monitor[];chartData:object[];onAdd:()=>void;onEdit:(m:Monitor)=>void;onCheck:(m:Monitor)=>void;onToggle:(m:Monitor)=>void;busyId:number|null;incidents:Incident[];incidentsUnavailable:boolean}) {
+  const pendingChecks = monitors.some(monitor => monitor.enabled && monitor.current_status === 'UNKNOWN')
+  const monitoringPaused = monitors.length > 0 && monitors.every(monitor => !monitor.enabled)
+  const health = monitoringPaused ? 'Monitoring paused' : (data?.offline_monitors ?? 0) > 0 ? 'Attention needed' : (data?.degraded_monitors ?? 0) > 0 ? 'Some services degraded' : pendingChecks ? 'Checks pending' : monitors.length ? 'All systems operational' : 'Awaiting monitors'
   return <>
-    <section className={`health-banner ${data?.offline_monitors ? 'health-warning' : ''}`}><span className="health-icon">{data?.offline_monitors ? <AlertTriangle size={18}/> : <ShieldCheck size={19}/>}</span><div><b>{health}</b><span>{monitors.length ? `${data?.online_monitors ?? 0} of ${monitors.length} services are responding normally` : 'Add your first monitor to start tracking availability and latency.'}</span></div><span className="health-time">{data?.offline_monitors ? `${data.offline_monitors} offline` : 'Updated just now'} <ArrowUpRight size={15}/></span></section>
+    <section className={`health-banner ${data?.offline_monitors && !monitoringPaused ? 'health-warning' : ''}`}><span className="health-icon">{data?.offline_monitors && !monitoringPaused ? <AlertTriangle size={18}/> : <ShieldCheck size={19}/>}</span><div><b>{health}</b><span>{monitors.length ? `${data?.online_monitors ?? 0} of ${monitors.length} services are responding normally` : 'Add your first monitor to start tracking availability and latency.'}</span></div><span className="health-time">{monitoringPaused ? 'Monitoring is disabled' : data?.offline_monitors ? `${data.offline_monitors} offline` : pendingChecks ? 'Awaiting first checks' : 'Updated just now'} <ArrowUpRight size={15}/></span></section>
     <section className="stats-grid"><StatCard label="MONITORED SERVICES" value={String(data?.total_monitors ?? 0).padStart(2,'0')} detail={`${data?.online_monitors ?? 0} online · ${data?.offline_monitors ?? 0} offline`} icon={Server} tone="purple"/><StatCard label="AVERAGE UPTIME" value={data?.average_uptime == null ? '—' : `${data.average_uptime.toFixed(2)}%`} detail="Across all recorded checks" icon={ShieldCheck} tone="green"/><StatCard label="AVG. RESPONSE TIME" value={data?.average_latency_ms == null ? '—' : `${Math.round(data.average_latency_ms)} ms`} detail="All monitored endpoints" icon={Zap} tone="amber"/><StatCard label="OPEN INCIDENTS" value={String(incidents.filter(i => !i.resolved_at).length).padStart(2,'0')} detail="Currently being tracked" icon={AlertTriangle} tone="red"/></section>
     <div className="dashboard-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h2>Response time</h2><p>Latency recorded over the last 24 hours</p></div><span className="chart-legend"><i/>Latency <span className="chart-unit">MS</span></span></div>{chartData.length ? <div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartData as never[]} margin={{top:12,right:10,left:-18,bottom:0}}><defs><linearGradient id="latencyFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#a58bff" stopOpacity={0.24}/><stop offset="95%" stopColor="#a58bff" stopOpacity={0}/></linearGradient></defs><CartesianGrid stroke="#252a35" vertical={false}/><XAxis dataKey="time" axisLine={false} tickLine={false} tick={{fill:'#707988',fontSize:11}} minTickGap={35}/><YAxis axisLine={false} tickLine={false} tick={{fill:'#707988',fontSize:11}}/><Tooltip contentStyle={{background:'#1b2029',border:'1px solid #303642',borderRadius:9,color:'#e9eaf0'}} formatter={(value) => [`${value} ms`,'Latency']}/><Area type="monotone" dataKey="latency_ms" stroke="#a58bff" strokeWidth={2} fill="url(#latencyFill)" activeDot={{r:4,fill:'#b69eff',stroke:'#191d25',strokeWidth:2}}/></AreaChart></ResponsiveContainer></div> : <EmptyChart onAdd={onAdd} hasMonitors={monitors.length > 0}/>}<div className="chart-footer"><span><i className="chart-footer-dot"/>Recorded checks</span><span>Last 24 hours <ChevronDown size={14}/></span></div></section>
-      <section className="panel activity-panel"><div className="panel-heading"><div><h2>Recent incidents</h2><p>Outages and recoveries</p></div><NavLink className="text-link" to="/incidents">View all <ArrowUpRight size={14}/></NavLink></div>{incidents.length ? <div className="incident-list">{incidents.slice(0,5).map(incident => {const monitor=monitors.find(m=>m.id===incident.monitor_id);return <div className="incident-row" key={incident.id}><span className={`incident-symbol ${incident.resolved_at?'resolved':''}`}>{incident.resolved_at?<Check size={13}/>:<AlertTriangle size={13}/>}</span><div className="incident-copy"><b>{monitor?.name ?? `Monitor #${incident.monitor_id}`}</b><span>{incident.resolved_at?'Recovered':'Service unavailable'}</span></div><time>{stamp(incident.started_at)}</time></div>})}</div> : <div className="mini-empty"><span className="mini-empty-icon"><ShieldCheck size={19}/></span><b>No incidents recorded</b><small>When a monitor goes offline, it’ll appear here.</small></div>}</section>
+      <section className="panel activity-panel"><div className="panel-heading"><div><h2>Recent incidents</h2><p>Outages and recoveries</p></div><NavLink className="text-link" to="/incidents">View all <ArrowUpRight size={14}/></NavLink></div>{incidents.length ? <div className="incident-list">{incidents.slice(0,5).map(incident => {const monitor=monitors.find(m=>m.id===incident.monitor_id);return <div className="incident-row" key={incident.id}><span className={`incident-symbol ${incident.resolved_at?'resolved':''}`}>{incident.resolved_at?<Check size={13}/>:<AlertTriangle size={13}/>}</span><div className="incident-copy"><b>{monitor?.name ?? `Monitor #${incident.monitor_id}`}</b><span>{incident.resolved_at?'Recovered':'Service unavailable'}</span></div><time>{stamp(incident.started_at)}</time></div>})}</div> : incidentsUnavailable ? <div className="mini-empty"><span className="mini-empty-icon"><AlertTriangle size={19}/></span><b>Incident data unavailable</b><small>Try again after checking the API connection.</small></div> : <div className="mini-empty"><span className="mini-empty-icon"><ShieldCheck size={19}/></span><b>No incidents recorded</b><small>When a monitor goes offline, it’ll appear here.</small></div>}</section>
     </div>
     <section className="panel monitor-panel"><div className="panel-heading"><div><h2>Your monitors <span className="count-chip">{monitors.length}</span></h2><p>Live status for all configured endpoints</p></div><NavLink to="/monitors" className="text-link">Manage monitors <ArrowUpRight size={14}/></NavLink></div><MonitorTable monitors={monitors.slice(0,5)} onEdit={onEdit} onCheck={onCheck} onToggle={onToggle} onDelete={() => {}} busyId={busyId} compact onAdd={onAdd}/></section>
   </>
@@ -204,13 +238,32 @@ function MonitorTable({monitors,onEdit,onCheck,onToggle,onDelete,busyId,compact=
   return <div className="table-scroll"><table><thead><tr><th>MONITOR</th><th>STATUS</th><th>RESPONSE</th><th>LAST CHECK</th>{!compact && <th>INTERVAL</th>}<th aria-label="Actions"/></tr></thead><tbody>{monitors.map(m=><tr key={m.id}><td><div className="monitor-cell"><span className={`service-icon service-${m.current_status.toLowerCase()}`}><Server size={16}/></span><span><b>{m.name}</b><small><span className="method-tag">{m.method}</span>{m.url}</small></span></div></td><td><StatusPill status={m.current_status}/></td><td className="mono-cell">{m.last_latency_ms == null ? '—' : `${Math.round(m.last_latency_ms)} ms`}</td><td className="time-cell">{ago(m.last_checked_at)}</td>{!compact&&<td className="interval-cell">Every {m.interval_seconds >= 3600 ? `${m.interval_seconds/3600}h` : m.interval_seconds >= 60 ? `${m.interval_seconds/60}m` : `${m.interval_seconds}s`}</td>}<td><div className="row-actions"><button className={`icon-button ${busyId===m.id?'working':''}`} title="Run check now" aria-label={`Check ${m.name} now`} disabled={busyId===m.id} onClick={()=>onCheck(m)}><RefreshCw size={15}/></button><button className="icon-button" title="Edit monitor" aria-label={`Edit ${m.name}`} onClick={()=>onEdit(m)}><Pencil size={15}/></button>{!compact&&<><button className="icon-button" title={m.enabled?'Pause monitoring':'Resume monitoring'} aria-label={m.enabled?'Pause':'Resume'} onClick={()=>onToggle(m)}>{m.enabled?<span className="pause-mark">Ⅱ</span>:<Activity size={15}/>}</button><button className="icon-button danger-hover" title="Delete monitor" aria-label={`Delete ${m.name}`} onClick={()=>onDelete(m)}><Trash2 size={15}/></button></>}</div></td></tr>)}</tbody></table></div>
 }
 
-function IncidentsPage({incidents,monitors}:{incidents:Incident[];monitors:Monitor[];onFilter:()=>void}) {
+function IncidentsPage({incidents,monitors,unavailable}:{incidents:Incident[];monitors:Monitor[];unavailable:boolean}) {
   const open = incidents.filter(i=>!i.resolved_at).length
-  return <><section className="stats-grid incident-stats"><StatCard label="TOTAL INCIDENTS" value={String(incidents.length).padStart(2,'0')} detail="Recorded in this workspace" icon={AlertTriangle} tone="red"/><StatCard label="ACTIVE NOW" value={String(open).padStart(2,'0')} detail="Awaiting service recovery" icon={Activity} tone="amber"/><StatCard label="SERVICES AFFECTED" value={String(new Set(incidents.filter(i=>!i.resolved_at).map(i=>i.monitor_id)).size).padStart(2,'0')} detail="With open incidents" icon={Server} tone="purple"/><StatCard label="RECOVERED" value={String(incidents.filter(i=>i.resolved_at).length).padStart(2,'0')} detail="Automatically resolved" icon={Check} tone="green"/></section><section className="panel monitor-panel standalone-panel"><div className="panel-heading"><div><h2>Incident history</h2><p>Every outage is tracked through recovery.</p></div><span className="period-chip">All time <ChevronDown size={13}/></span></div>{incidents.length ? <div className="incident-table">{incidents.map(i=>{const m=monitors.find(x=>x.id===i.monitor_id);return <div className="incident-card" key={i.id}><span className={`incident-symbol ${i.resolved_at?'resolved':''}`}>{i.resolved_at?<Check size={14}/>:<AlertTriangle size={14}/>}</span><div className="incident-card-main"><div><b>{m?.name ?? `Monitor #${i.monitor_id}`}</b><span className={i.resolved_at?'recovered-label':'open-label'}>{i.resolved_at?'Recovered':'Ongoing'}</span></div><small>{i.message}</small></div><div className="incident-meta"><b>{duration(i.duration_seconds)}</b><small>{stamp(i.started_at)}</small></div></div>})}</div>:<div className="empty-state"><span className="empty-icon"><ShieldCheck size={22}/></span><h3>All quiet on the API front</h3><p>There are no incidents yet. If a monitored service becomes unreachable, its incident will be recorded here.</p></div>}</section></>
+  return <>
+    {!(unavailable && incidents.length === 0) && <section className="stats-grid incident-stats">
+      <StatCard label="TOTAL INCIDENTS" value={String(incidents.length).padStart(2,'0')} detail="Recorded in this workspace" icon={AlertTriangle} tone="red"/>
+      <StatCard label="ACTIVE NOW" value={String(open).padStart(2,'0')} detail="Awaiting service recovery" icon={Activity} tone="amber"/>
+      <StatCard label="SERVICES AFFECTED" value={String(new Set(incidents.filter(i=>!i.resolved_at).map(i=>i.monitor_id)).size).padStart(2,'0')} detail="With open incidents" icon={Server} tone="purple"/>
+      <StatCard label="RECOVERED" value={String(incidents.filter(i=>i.resolved_at).length).padStart(2,'0')} detail="Automatically resolved" icon={Check} tone="green"/>
+    </section>}
+    <section className="panel monitor-panel standalone-panel">
+      <div className="panel-heading"><div><h2>Incident history</h2><p>Every outage is tracked through recovery.</p></div><span className="period-chip">All time <ChevronDown size={13}/></span></div>
+      {incidents.length ? <div className="incident-table">{incidents.map(i=>{const m=monitors.find(x=>x.id===i.monitor_id);return <div className="incident-card" key={i.id}><span className={`incident-symbol ${i.resolved_at?'resolved':''}`}>{i.resolved_at?<Check size={14}/>:<AlertTriangle size={14}/>}</span><div className="incident-card-main"><div><b>{m?.name ?? `Monitor #${i.monitor_id}`}</b><span className={i.resolved_at?'recovered-label':'open-label'}>{i.resolved_at?'Recovered':'Ongoing'}</span></div><small>{i.message}</small></div><div className="incident-meta"><b>{duration(i.duration_seconds)}</b><small>{stamp(i.started_at)}</small></div></div>})}</div>
+        : unavailable ? <div className="empty-state" role="alert"><span className="empty-icon"><AlertTriangle size={22}/></span><h3>Incident data unavailable</h3><p>We could not load incident history. Check the API connection and retry.</p></div>
+          : <div className="empty-state"><span className="empty-icon"><ShieldCheck size={22}/></span><h3>All quiet on the API front</h3><p>There are no incidents yet. If a monitored service becomes unreachable, its incident will be recorded here.</p></div>}
+    </section>
+  </>
 }
 
-function HistoryPage({checks,monitors,filterId,setFilterId,start,setStart,end,setEnd,onApply,exportUrl}:{checks:CheckRow[];monitors:Monitor[];filterId:string;setFilterId:(s:string)=>void;start:string;setStart:(s:string)=>void;end:string;setEnd:(s:string)=>void;onApply:()=>void;exportUrl:string}) {
-  return <section className="panel monitor-panel standalone-panel"><div className="panel-heading"><div><h2>Check history</h2><p>Inspect the latest response details from your monitors.</p></div><a className="button secondary" href={exportUrl}><ArrowDownToLine size={16}/>Export CSV</a></div><div className="filter-bar"><label className="select-filter"><Search size={15}/><select aria-label="Filter by monitor" value={filterId} onChange={e=>setFilterId(e.target.value)}><option value="">All monitors</option>{monitors.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label><label className="date-filter">From<input aria-label="Start date" type="datetime-local" value={start} onChange={e=>setStart(e.target.value)}/></label><label className="date-filter">To<input aria-label="End date" type="datetime-local" value={end} onChange={e=>setEnd(e.target.value)}/></label><button className="button secondary" onClick={onApply}>Apply filters</button></div>{checks.length ? <div className="table-scroll"><table><thead><tr><th>MONITOR</th><th>RESULT</th><th>STATUS CODE</th><th>LATENCY</th><th>CHECKED AT</th></tr></thead><tbody>{checks.map(c=><tr key={c.id}><td className="history-monitor">{monitors.find(m=>m.id===c.monitor_id)?.name ?? `#${c.monitor_id}`}</td><td><span className={`result-tag ${c.success?'result-ok':'result-fail'}`}><i/>{c.success?'Response received':'No response'}</span></td><td className="mono-cell">{c.status_code ?? '—'}</td><td className="mono-cell">{c.latency_ms == null ? '—' : `${c.latency_ms.toFixed(1)} ms`}</td><td className="time-cell">{stamp(c.checked_at)}</td></tr>)}</tbody></table></div>:<div className="empty-state"><span className="empty-icon"><Clock3 size={22}/></span><h3>No checks match these filters</h3><p>Check history will appear as soon as your monitors run.</p></div>}</section>
+function HistoryPage({checks,monitors,unavailable,filterId,setFilterId,start,setStart,end,setEnd,onApply,exportUrl}:{checks:CheckRow[];monitors:Monitor[];unavailable:boolean;filterId:string;setFilterId:(s:string)=>void;start:string;setStart:(s:string)=>void;end:string;setEnd:(s:string)=>void;onApply:()=>void;exportUrl:string}) {
+  return <section className="panel monitor-panel standalone-panel">
+    <div className="panel-heading"><div><h2>Check history</h2><p>Inspect the latest response details from your monitors.</p></div><a className="button secondary" href={exportUrl}><ArrowDownToLine size={16}/>Export CSV</a></div>
+    <div className="filter-bar"><label className="select-filter"><Search size={15}/><select aria-label="Filter by monitor" value={filterId} onChange={e=>setFilterId(e.target.value)}><option value="">All monitors</option>{monitors.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label><label className="date-filter">From<input aria-label="Start date" type="datetime-local" value={start} onChange={e=>setStart(e.target.value)}/></label><label className="date-filter">To<input aria-label="End date" type="datetime-local" value={end} onChange={e=>setEnd(e.target.value)}/></label><button className="button secondary" onClick={onApply}>Apply filters</button></div>
+    {checks.length ? <div className="table-scroll"><table><thead><tr><th>MONITOR</th><th>RESULT</th><th>STATUS CODE</th><th>LATENCY</th><th>CHECKED AT</th></tr></thead><tbody>{checks.map(c=><tr key={c.id}><td className="history-monitor">{monitors.find(m=>m.id===c.monitor_id)?.name ?? `#${c.monitor_id}`}</td><td><span className={`result-tag ${c.success?'result-ok':'result-fail'}`}><i/>{c.success?'Response received':'No response'}</span></td><td className="mono-cell">{c.status_code ?? '—'}</td><td className="mono-cell">{c.latency_ms == null ? '—' : `${c.latency_ms.toFixed(1)} ms`}</td><td className="time-cell">{stamp(c.checked_at)}</td></tr>)}</tbody></table></div>
+      : unavailable ? <div className="empty-state" role="alert"><span className="empty-icon"><AlertTriangle size={22}/></span><h3>Check history unavailable</h3><p>We could not load check history. Check the API connection and retry.</p></div>
+        : <div className="empty-state"><span className="empty-icon"><Clock3 size={22}/></span><h3>No checks match these filters</h3><p>Check history will appear as soon as your monitors run.</p></div>}
+  </section>
 }
 
 function SettingsPage() { return <section className="panel settings-panel"><div className="panel-heading"><div><h2>Workspace settings</h2><p>Information about this DevPulse instance.</p></div></div><div className="settings-row"><span className="settings-icon"><ShieldCheck size={18}/></span><div><b>Local-first by design</b><small>Your monitor configuration and check history are stored in the local SQLite database.</small></div><span className="period-chip">Active</span></div><div className="settings-row"><span className="settings-icon"><Activity size={18}/></span><div><b>Health classification</b><small>2xx/3xx responses are online. 4xx/5xx responses are degraded. Network and timeout failures are offline.</small></div></div><div className="settings-row"><span className="settings-icon"><ExternalLink size={18}/></span><div><b>Public endpoints only</b><small>Local, private, reserved and link-local destinations are blocked to reduce SSRF risk.</small></div></div><div className="settings-row"><span className="settings-icon"><Gauge size={18}/></span><div><b>Refresh cadence</b><small>The dashboard refreshes every 10 seconds while open.</small></div></div></section> }

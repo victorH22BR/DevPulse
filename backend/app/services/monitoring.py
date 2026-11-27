@@ -2,11 +2,12 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from threading import Lock
 
 import anyio
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core.config import get_settings
 from app.database.connection import SessionLocal
@@ -14,6 +15,7 @@ from app.models import Check, Incident, Monitor
 from app.services.url_safety import SafeTarget, resolve_public_target
 
 logger = logging.getLogger(__name__)
+_record_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class MonitorTarget:
     timeout_seconds: float
     interval_seconds: int
     last_checked_at: datetime | None
+    scheduled: bool = False
 
 
 class PinnedIPTransport(httpx.AsyncHTTPTransport):
@@ -57,7 +60,7 @@ async def _request(target: SafeTarget, method: str, timeout: float) -> tuple[int
             return response.status_code, round((time.perf_counter() - started) * 1000, 2)
 
 
-def _snapshot(monitor: Monitor) -> MonitorTarget:
+def _snapshot(monitor: Monitor, *, scheduled: bool = False) -> MonitorTarget:
     return MonitorTarget(
         monitor.id,
         monitor.url,
@@ -65,7 +68,34 @@ def _snapshot(monitor: Monitor) -> MonitorTarget:
         monitor.timeout_seconds,
         monitor.interval_seconds,
         monitor.last_checked_at,
+        scheduled,
     )
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _matches_target(monitor: Monitor, target: MonitorTarget) -> bool:
+    return (
+        monitor.url == target.url
+        and monitor.method == target.method
+        and monitor.timeout_seconds == target.timeout_seconds
+        and monitor.interval_seconds == target.interval_seconds
+    )
+
+
+def _scheduled_target_is_current(target: MonitorTarget) -> bool:
+    with SessionLocal() as session:
+        monitor = session.get(Monitor, target.id)
+        return bool(
+            monitor
+            and monitor.enabled
+            and _matches_target(monitor, target)
+            and _utc(monitor.last_checked_at) == _utc(target.last_checked_at)
+        )
 
 
 def _record_check(
@@ -75,9 +105,14 @@ def _record_check(
     latency_ms: float | None,
     error: str | None,
 ) -> Check | None:
-    with SessionLocal() as session:
+    with _record_lock, SessionLocal() as session:
         monitor = session.get(Monitor, target.id)
-        if monitor is None:
+        if monitor is None or not _matches_target(monitor, target):
+            return None
+        if target.scheduled and (
+            not monitor.enabled
+            or _utc(monitor.last_checked_at) != _utc(target.last_checked_at)
+        ):
             return None
         success = status_code is not None
         monitor.last_checked_at = checked_at
@@ -121,6 +156,10 @@ async def run_check(monitor: MonitorTarget | Monitor) -> Check | None:
     latency_ms: float | None = None
     error: str | None = None
     try:
+        if target.scheduled and not await anyio.to_thread.run_sync(
+            _scheduled_target_is_current, target
+        ):
+            return None
         safe_target = await resolve_public_target(target.url)
         status_code, latency_ms = await _request(safe_target, target.method, target.timeout_seconds)
     except (httpx.TimeoutException, TimeoutError):
@@ -140,7 +179,7 @@ def _due_targets() -> list[MonitorTarget]:
     with SessionLocal() as session:
         monitors = session.scalars(select(Monitor).where(Monitor.enabled.is_(True))).all()
         return [
-            _snapshot(monitor)
+            _snapshot(monitor, scheduled=True)
             for monitor in monitors
             if monitor.last_checked_at is None
             or (now - monitor.last_checked_at.replace(tzinfo=UTC)).total_seconds()
@@ -148,9 +187,23 @@ def _due_targets() -> list[MonitorTarget]:
         ]
 
 
+def _prune_old_checks() -> int:
+    cutoff = datetime.now(UTC) - timedelta(days=get_settings().check_retention_days)
+    with SessionLocal() as session:
+        result = session.execute(delete(Check).where(Check.checked_at < cutoff))
+        session.commit()
+        return result.rowcount or 0
+
+
 async def scheduler_loop(stop: asyncio.Event) -> None:
+    last_cleanup = 0.0
     while not stop.is_set():
         try:
+            if time.monotonic() - last_cleanup >= 86400:
+                removed = await anyio.to_thread.run_sync(_prune_old_checks)
+                if removed:
+                    logger.info("Pruned %d check records past retention", removed)
+                last_cleanup = time.monotonic()
             targets = await anyio.to_thread.run_sync(_due_targets)
             semaphore = asyncio.Semaphore(10)
 

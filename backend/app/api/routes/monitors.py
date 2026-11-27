@@ -1,8 +1,10 @@
 import asyncio
+from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from app.core.config import get_settings
 from app.database.connection import SessionLocal
 from app.models import Monitor
 from app.schemas.check import CheckRead
@@ -11,6 +13,7 @@ from app.services.monitoring import MonitorTarget, run_check
 from app.services.url_safety import UnsafeTarget, resolve_public_target
 
 router = APIRouter(prefix="/api/monitors", tags=["monitors"])
+_create_lock = Lock()
 
 
 def get_monitor(session, monitor_id: int) -> Monitor:
@@ -33,7 +36,13 @@ def create_monitor(payload: MonitorCreate) -> MonitorRead:
         asyncio.run(resolve_public_target(payload.url))
     except UnsafeTarget as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    with SessionLocal() as session:
+    with _create_lock, SessionLocal() as session:
+        monitor_count = session.scalar(select(func.count()).select_from(Monitor)) or 0
+        if monitor_count >= get_settings().max_monitors:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Monitor limit reached ({get_settings().max_monitors})",
+            )
         monitor = Monitor(**payload.model_dump())
         session.add(monitor)
         session.commit()
